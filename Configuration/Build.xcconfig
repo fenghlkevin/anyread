@@ -1,0 +1,6 @@
+// Optional local signing and iCloud settings. See README.md.
+ANYREAD_CODE_SIGN_STYLE = Automatic
+ANYREAD_BUNDLE_ID = com.anyread.reader
+ANYREAD_CLOUD_ENVIRONMENT = Development
+ANYREAD_CLOUD_CONTAINER =
+#include? "Local.xcconfig"

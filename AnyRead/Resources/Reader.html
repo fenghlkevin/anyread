@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src anyread-image:">
+<style>
+:root { --paper: #f5eedf; --ink: #392e24; --accent: #765037; --highlight: #e7b85e; --gutter: 36px; }
+* { box-sizing: border-box; }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+html, body { background: var(--paper); color: var(--ink); }
+#viewport { position: absolute; inset: 0; overflow: auto; overscroll-behavior: none; overflow-anchor: none; background: var(--paper); }
+#viewport.paged { overflow: hidden; }
+/* macOS scrolls the document itself so WebKit paints the full window viewport. */
+html.document-scroll { overflow-y: auto; overflow-x: hidden; overflow-anchor: none; }
+html.document-scroll.windowed, html.windowed #viewport.mobile { scrollbar-width: none; }
+html.document-scroll body { height: auto; min-height: 100%; overflow: visible; }
+html.document-scroll #viewport { position: relative; min-height: 100vh; overflow: visible; }
+#paper {
+  position: relative;
+  margin-inline: auto;
+  padding-block: 28px 42px;
+  width: calc(100% - var(--gutter) * 2);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-kerning: normal;
+}
+#viewport.paged #paper { height: 100%; margin-inline: var(--gutter) 0; column-fill: auto; column-gap: calc(var(--gutter) * 2); }
+#viewport.mobile { --gutter: clamp(15px, 4vw, 30px); }
+#viewport.mobile.paged { touch-action: pan-y; }
+#viewport.mobile #paper { padding-top: 19px; }
+#tail { position: absolute; top: 0; width: 1px; height: 1px; pointer-events: none; }
+p { margin: 0 0 .58em; }
+p.empty { margin: 0; line-height: .52; }
+p.heading { font-weight: 700; color: var(--accent); break-after: avoid; }
+p.illustration { text-align: center; break-inside: avoid; }
+p.illustration img { display: block; max-width: 100%; max-height: 72vh; margin-inline: auto; object-fit: contain; }
+p.illustration .anchor { font-size: 0; }
+::selection { background: var(--highlight); color: #271c15; }
+::highlight(found) { background: var(--highlight); color: #271c15; }
+#selectionMenu {
+  position: fixed; z-index: 2; display: flex; gap: 3px; padding: 4px;
+  border: 1px solid #857a6d55; border-radius: 9px; box-shadow: 0 4px 18px #0003;
+  background: var(--paper); color: var(--ink); font: 13px -apple-system, sans-serif;
+}
+#selectionMenu[hidden] { display: none; }
+#selectionMenu button { background: transparent; color: inherit; border: 0; padding: 6px 10px; cursor: pointer; }
+#selectionMenu button:hover { background: var(--highlight); color: #271c15; border-radius: 5px; }
+</style>
+</head>
+<body>
+<div id="viewport"><article id="paper"></article><div id="tail" hidden></div></div>
+<div id="selectionMenu" hidden><button id="copy">复制</button><button id="find">全文搜索</button></div>
+<script>
+'use strict';
+const viewport = document.getElementById('viewport');
+const paper = document.getElementById('paper');
+const tail = document.getElementById('tail');
+const menu = document.getElementById('selectionMenu');
+let lines = [], config, length = 0;
+let rangeStart = 0, rangeEnd = 0, requestingWindow = false;
+let anchor = 0, currentPage = 0, pages = 1, columns = 1;
+let layoutFrame, scrollFrame, imageFrame, dragTime = 0, wheelDistance = 0, wheelTime = 0;
+let layoutWidth = 0, layoutHeight = 0;
+let suppressedTop = null, activeMatchLength = 0;
+let touchStart = null, lastTouchTurn = 0;
+let bookSession = null;
+function topInset() { return config?.mobile ? 19 : 28; }
+
+function scrollSurface() {
+  return document.documentElement.classList.contains('document-scroll')
+    ? document.scrollingElement : viewport;
+}
+
+function post(message) {
+  if (bookSession !== null) window.webkit?.messageHandlers.reader.postMessage({...message, bookSession});
+}
+
+function lineIndex(offset) {
+  let low = 0, high = lines.length;
+  while (low + 1 < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (lines[middle].offset <= offset) low = middle;
+    else high = middle;
+  }
+  return low;
+}
+
+function point(offset) {
+  const line = lines[lineIndex(offset)];
+  const node = line.element.classList.contains('illustration') ? line.element.firstChild.firstChild : line.element.firstChild;
+  return [node, Math.max(0, Math.min(node.length, offset - line.offset))];
+}
+
+function rectAt(offset) {
+  const [node, index] = point(offset);
+  if (node.parentElement.classList.contains('anchor')) return node.parentElement.parentElement.getBoundingClientRect();
+  const range = new Range();
+  const start = Math.min(index, node.length - 1);
+  range.setStart(node, start);
+  range.setEnd(node, start + 1);
+  const rect = range.getBoundingClientRect();
+  return rect.height ? rect : node.parentElement.getBoundingClientRect();
+}
+
+function columnAt(offset) {
+  const step = viewport.clientWidth / columns;
+  return Math.max(0, Math.floor((rectAt(offset).left - paper.getBoundingClientRect().left + 1) / step));
+}
+
+function firstOffset(predicate) {
+  let low = rangeStart, high = Math.max(rangeStart, rangeEnd - 1);
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (predicate(middle)) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
+
+function displayedPosition(user) {
+  return {type: 'position', offset: anchor, page: currentPage + 1, pages, user, bookSession,
+    previousSection: config.paged && rangeStart > 0, nextSection: config.paged && rangeEnd < length};
+}
+
+function report(user) {
+  const position = displayedPosition(user);
+  post(position);
+  return position;
+}
+
+function positionAt(offset, matchLength = 0, visibleTop = topInset()) {
+  anchor = Math.min(Math.max(offset, rangeStart), rangeEnd);
+  activeMatchLength = matchLength;
+  CSS.highlights?.delete('found');
+  if (matchLength > 0 && CSS.highlights) {
+    const range = new Range();
+    range.setStart(...point(anchor));
+    range.setEnd(...point(Math.min(rangeEnd, anchor + matchLength)));
+    CSS.highlights.set('found', new Highlight(range));
+  }
+  if (config.paged) {
+    currentPage = Math.min(pages - 1, Math.floor(columnAt(anchor) / columns));
+    viewport.scrollLeft = currentPage * viewport.clientWidth;
+  } else {
+    const scroller = scrollSurface();
+    const top = anchor === 0 ? 0 : scroller.scrollTop + rectAt(anchor).top - visibleTop;
+    scroller.scrollTop = top;
+    suppressedTop = scroller.scrollTop;
+  }
+}
+
+function layout(offset, matchLength = 0, pageTurn = false) {
+  if (!config) return;
+  cancelAnimationFrame(scrollFrame);
+  menu.hidden = true;
+  const root = document.documentElement;
+  root.classList.toggle('document-scroll', !config.mobile && !config.paged);
+  viewport.classList.toggle('mobile', !!config.mobile);
+  viewport.classList.toggle('paged', config.paged);
+  const { clientWidth: width, clientHeight: height } = scrollSurface();
+  if (width <= 72 || height <= 80) {
+    anchor = offset;
+    activeMatchLength = matchLength;
+    layoutWidth = 0;
+    return;
+  }
+  layoutWidth = width;
+  layoutHeight = height;
+  columns = config.spread === 'double' || (config.spread === 'auto' && width >= (config.mobile ? 800 : 1020)) ? 2 : 1;
+  if (config.paged || config.mobile) root.scrollTop = 0;
+  viewport.scrollLeft = 0;
+  tail.hidden = true;
+  paper.style.maxWidth = config.paged ? 'none' : config.width + 'px';
+  paper.style.columnCount = config.paged ? columns : 'auto';
+  paper.style.paddingBottom = config.paged ? '32px' : 'min(42vh, 320px)';
+  pages = config.paged ? Math.floor(columnAt(Math.max(rangeStart, rangeEnd - 1)) / columns) + 1 : 1;
+  if (config.paged) {
+    tail.style.left = (pages * width - 1) + 'px';
+    tail.hidden = false;
+  }
+  positionAt(offset, matchLength);
+  if (pageTurn) anchor = firstOffsetOnPage(currentPage);
+  return report(pageTurn);
+}
+
+function firstOffsetOnPage(page) {
+  return page === 0 ? rangeStart : firstOffset(offset => columnAt(offset) >= page * columns);
+}
+
+function goToPage(page) {
+  if (!config?.paged || requestingWindow) return;
+  const nextSection = page >= pages && rangeEnd < length;
+  const previousSection = page < 0 && rangeStart > 0;
+  if (nextSection || previousSection) {
+    requestingWindow = true;
+    post({type: 'readerPage', offset: nextSection ? rangeEnd : rangeStart - 1});
+    return;
+  }
+  const next = Math.min(pages - 1, Math.max(0, page));
+  if (next === currentPage) return;
+  currentPage = next;
+  activeMatchLength = 0;
+  CSS.highlights?.delete('found');
+  viewport.scrollLeft = next * viewport.clientWidth;
+  anchor = firstOffsetOnPage(next);
+  report(true);
+}
+
+window.reader = {
+  clear() {
+    bookSession = null;
+    config = undefined;
+    cancelAnimationFrame(layoutFrame);
+    cancelAnimationFrame(scrollFrame);
+    cancelAnimationFrame(imageFrame);
+    lines = [];
+    rangeStart = rangeEnd = length = anchor = currentPage = activeMatchLength = 0;
+    layoutWidth = layoutHeight = dragTime = wheelTime = wheelDistance = lastTouchTurn = 0;
+    pages = columns = 1;
+    suppressedTop = touchStart = null;
+    requestingWindow = false;
+    paper.replaceChildren();
+    menu.hidden = tail.hidden = true;
+    CSS.highlights?.delete('found');
+    getSelection()?.removeAllRanges();
+    document.documentElement.classList.remove('windowed', 'document-scroll');
+    viewport.classList.remove('paged', 'mobile');
+    viewport.scrollTo(0, 0);
+  },
+  open(text, headings, start = 0, totalLength = text.length, illustrations = {}, session = bookSession) {
+    bookSession = session;
+    length = totalLength;
+    rangeStart = start;
+    rangeEnd = start + text.length;
+    requestingWindow = false;
+    document.documentElement.classList.toggle('windowed', rangeStart > 0 || rangeEnd < length);
+    const headingOffsets = new Set(headings);
+    const fragment = document.createDocumentFragment();
+    let offset = start;
+    lines = text.split('\n').map(text => {
+      const element = document.createElement('p');
+      if (!text.trim()) element.classList.add('empty');
+      if (headingOffsets.has(offset)) element.classList.add('heading');
+      if (Object.hasOwn(illustrations, offset)) {
+        element.classList.add('illustration');
+        const anchorNode = document.createElement('span');
+        anchorNode.className = 'anchor';
+        anchorNode.textContent = text;
+        element.append(anchorNode);
+        const img = document.createElement('img');
+        img.alt = illustrations[offset];
+        img.loading = config?.paged ? 'eager' : 'lazy';
+        img.addEventListener('load', () => {
+          if (!config?.paged || !img.isConnected) return;
+          cancelAnimationFrame(imageFrame);
+          imageFrame = requestAnimationFrame(() => layout(anchor, activeMatchLength));
+        });
+        img.src = 'anyread-image://illustration/' + bookSession + '/' + offset;
+        element.append(img);
+      } else {
+        element.textContent = text || '\u00a0';
+      }
+      fragment.append(element);
+      const line = {offset, element};
+      offset += text.length + 1;
+      return line;
+    });
+    paper.replaceChildren(fragment);
+  },
+  apply(settings, offset, matchLength, pageTurn = false) {
+    config = settings;
+    for (const [key, value] of Object.entries(settings.colors)) {
+      document.documentElement.style.setProperty('--' + key, value);
+    }
+    paper.style.fontFamily = settings.family;
+    paper.style.fontSize = settings.size + 'px';
+    paper.style.fontWeight = settings.bold ? '700' : '400';
+    paper.style.lineHeight = settings.leading;
+    if (settings.paged) paper.querySelectorAll('img[loading="lazy"]').forEach(img => { img.loading = 'eager'; });
+    if (settings.mobile) paper.style.webkitUserSelect = settings.selection === 'disabled' ? 'none' : 'text';
+    return layout(offset, matchLength, pageTurn);
+  },
+  firstPosition() {
+    resize();
+    return config && lines.length && layoutWidth > 72 && layoutHeight > 80
+      ? displayedPosition(false) : null;
+  },
+  replaceWindow(text, headings, start, totalLength, fallbackOffset, illustrations) {
+    cancelAnimationFrame(scrollFrame);
+    const previous = anchor;
+    const usePrevious = previous >= start && previous < start + text.length;
+    const visibleTop = usePrevious ? rectAt(previous).top : topInset();
+    this.open(text, headings, start, totalLength, illustrations);
+    positionAt(usePrevious ? previous : fallbackOffset, activeMatchLength, visibleTop);
+    report(false);
+  },
+  jump(offset, matchLength) {
+    requestingWindow = false;
+    positionAt(offset, matchLength);
+    report(false);
+  },
+  turn(direction) { goToPage(currentPage + direction); },
+  resize
+};
+
+function needsResize() {
+  const { clientWidth, clientHeight } = scrollSurface();
+  return clientWidth !== layoutWidth || clientHeight !== layoutHeight;
+}
+
+function resize() {
+  if (!config || !lines.length || !needsResize()) return;
+  if (config.paged || !layoutWidth) {
+    layout(anchor, activeMatchLength);
+  } else {
+    const { clientWidth, clientHeight } = scrollSurface();
+    const widthChanged = clientWidth !== layoutWidth;
+    layoutWidth = clientWidth;
+    layoutHeight = clientHeight;
+    // CSS fills the visible area. Only a width change rewraps the text.
+    if (widthChanged) {
+      cancelAnimationFrame(scrollFrame);
+      positionAt(anchor, activeMatchLength);
+    }
+  }
+}
+
+function scheduleResize() {
+  cancelAnimationFrame(layoutFrame);
+  layoutFrame = requestAnimationFrame(resize);
+}
+
+new ResizeObserver(scheduleResize).observe(viewport);
+window.addEventListener('resize', scheduleResize);
+
+function onScroll(source) {
+  if (!config || config.paged || source !== scrollSurface() || needsResize()) return;
+  const wasProgrammatic = suppressedTop !== null && Math.abs(source.scrollTop - suppressedTop) < 1;
+  suppressedTop = null;
+  if (wasProgrammatic) return;
+  menu.hidden = true;
+  cancelAnimationFrame(scrollFrame);
+  scrollFrame = requestAnimationFrame(() => {
+    if (needsResize()) return;
+    activeMatchLength = 0;
+    CSS.highlights?.delete('found');
+    anchor = source.scrollTop < 1 ? rangeStart : firstOffset(offset => rectAt(offset).bottom > topInset());
+    report(true);
+    const nearStart = rangeStart > 0 && anchor - rangeStart < 9000;
+    const nearEnd = rangeEnd < length && (
+      rangeEnd - anchor < 9000 || source.scrollHeight - source.scrollTop - source.clientHeight < source.clientHeight
+    );
+    if (!requestingWindow && (nearStart || nearEnd)) {
+      requestingWindow = true;
+      post({type: 'readerWindow', offset: anchor});
+    }
+  });
+}
+
+viewport.addEventListener('scroll', () => onScroll(viewport));
+document.addEventListener('scroll', () => onScroll(document.scrollingElement));
+
+viewport.addEventListener('wheel', event => {
+  if (!config?.paged) return;
+  event.preventDefault();
+  const now = performance.now();
+  if (now - wheelTime > 130) { wheelDistance = 0; dragTime = 0; }
+  wheelTime = now;
+  if (dragTime) return;
+  wheelDistance += Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+  if (Math.abs(wheelDistance) >= 38) {
+    goToPage(currentPage + Math.sign(wheelDistance));
+    dragTime = now;
+  }
+}, {passive: false});
+
+viewport.addEventListener('touchstart', event => {
+  if (config?.mobile && config.paged && event.touches.length === 1) {
+    const touch = event.touches[0];
+    touchStart = {x: touch.clientX, y: touch.clientY};
+  } else {
+    touchStart = null;
+  }
+}, {passive: true});
+
+viewport.addEventListener('touchcancel', () => { touchStart = null; }, {passive: true});
+
+viewport.addEventListener('touchend', event => {
+  if (!touchStart || !event.changedTouches.length) return;
+  const touch = event.changedTouches[0];
+  const dx = touch.clientX - touchStart.x;
+  const dy = touch.clientY - touchStart.y;
+  touchStart = null;
+  if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.4 && !String(getSelection()).trim()) {
+    lastTouchTurn = performance.now();
+    goToPage(currentPage + (dx < 0 ? 1 : -1));
+  }
+}, {passive: true});
+
+viewport.addEventListener('click', event => {
+  if (!config || event.button !== 0 || event.metaKey || event.ctrlKey || String(getSelection()).trim() ||
+      (lastTouchTurn && performance.now() - lastTouchTurn < 350)) return;
+  if (config.mobile && config.paged && event.clientX < viewport.clientWidth * 0.22) goToPage(currentPage - 1);
+  else if (config.mobile && config.paged && event.clientX > viewport.clientWidth * 0.78) goToPage(currentPage + 1);
+  else post({type: 'tap'});
+});
+
+document.addEventListener('keydown', event => {
+  if (!config?.paged || event.metaKey || event.ctrlKey || event.altKey) return;
+  const directions = {ArrowRight: 1, PageDown: 1, ArrowLeft: -1, PageUp: -1};
+  const direction = event.key === ' ' ? (event.shiftKey ? -1 : 1) : directions[event.key];
+  if (!direction || event.target.closest('button')) return;
+  event.preventDefault();
+  goToPage(currentPage + direction);
+});
+
+function showSelection(x, y) {
+  if (!String(getSelection()).trim()) return;
+  menu.hidden = false;
+  menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + 'px';
+  menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + 'px';
+}
+
+document.addEventListener('pointerdown', event => {
+  if (!menu.contains(event.target)) menu.hidden = true;
+});
+
+document.addEventListener('pointerup', event => {
+  if (event.button === 0 && config?.selection === 'automatic' && !menu.contains(event.target)) {
+    requestAnimationFrame(() => showSelection(event.clientX + 8, event.clientY + 10));
+  }
+});
+
+document.addEventListener('contextmenu', event => {
+  if (config?.mobile || !String(getSelection()).trim()) return;
+  event.preventDefault();
+  if (config?.selection === 'secondaryClick') showSelection(event.clientX, event.clientY);
+});
+
+menu.addEventListener('mousedown', event => event.preventDefault());
+for (const action of ['copy', 'find']) {
+  document.getElementById(action).addEventListener('click', () => {
+    const text = String(getSelection());
+    if (text) post({type: action, text});
+    menu.hidden = true;
+  });
+}
+</script>
+</body>
+</html>

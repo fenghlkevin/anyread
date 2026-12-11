@@ -1,0 +1,51 @@
+name: AnyRead
+options:
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+configFiles:
+  Debug: Configuration/Build.xcconfig
+  Release: Configuration/Build.xcconfig
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.20
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_FILE: Configuration/Info.plist
+    PRODUCT_BUNDLE_IDENTIFIER: "$(ANYREAD_BUNDLE_ID)"
+    CURRENT_PROJECT_VERSION: 22
+    MARKETING_VERSION: "0.5.12"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    CODE_SIGN_STYLE: "$(ANYREAD_CODE_SIGN_STYLE)"
+    INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+    INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.books"
+targets:
+  AnyRead-iOS:
+    type: application
+    platform: iOS
+    sources: [AnyRead]
+    dependencies:
+      - package: ZIPFoundation
+    settings:
+      base:
+        PRODUCT_NAME: AnyRead
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+  AnyRead-macOS:
+    type: application
+    platform: macOS
+    sources: [AnyRead]
+    dependencies:
+      - package: ZIPFoundation
+    settings:
+      base:
+        PRODUCT_NAME: AnyRead
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_OUTGOING_NETWORK_CONNECTIONS: YES
+        ENABLE_USER_SELECTED_FILES: readonly
