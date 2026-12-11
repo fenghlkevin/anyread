@@ -26,9 +26,11 @@ html.document-scroll #viewport { position: relative; min-height: 100vh; overflow
   font-kerning: normal;
 }
 #viewport.paged #paper { height: 100%; margin-inline: var(--gutter) 0; column-fill: auto; column-gap: calc(var(--gutter) * 2); }
+html.document-scroll #paper { padding-top: 14px; }
 #viewport.mobile { --gutter: clamp(15px, 4vw, 30px); }
 #viewport.mobile.paged { touch-action: pan-y; }
 #viewport.mobile #paper { padding-top: 19px; }
+#viewport.mobile p:not(.heading):not(.illustration) { text-align: justify; text-align-last: start; }
 #tail { position: absolute; top: 0; width: 1px; height: 1px; pointer-events: none; }
 p { margin: 0 0 .58em; }
 p.empty { margin: 0; line-height: .52; }
@@ -38,6 +40,11 @@ p.illustration img { display: block; max-width: 100%; max-height: 72vh; margin-i
 p.illustration .anchor { font-size: 0; }
 ::selection { background: var(--highlight); color: #271c15; }
 ::highlight(found) { background: var(--highlight); color: #271c15; }
+::highlight(mark-yellow) { background: #f4ce65a6; }
+::highlight(mark-green) { background: #8bc99299; }
+::highlight(mark-blue) { background: #84bde9a6; }
+::highlight(mark-pink) { background: #e99aac9c; }
+::highlight(mark-purple) { background: #b69ce9a6; }
 #selectionMenu {
   position: fixed; z-index: 2; display: flex; gap: 3px; padding: 4px;
   border: 1px solid #857a6d55; border-radius: 9px; box-shadow: 0 4px 18px #0003;
@@ -45,12 +52,22 @@ p.illustration .anchor { font-size: 0; }
 }
 #selectionMenu[hidden] { display: none; }
 #selectionMenu button { background: transparent; color: inherit; border: 0; padding: 6px 10px; cursor: pointer; }
+#selectionMenu:not(.mac-marks) [data-mark] { display: none; }
+#selectionMenu button.mark-color { width: 26px; padding-inline: 0; color: var(--mark-color); font-size: 17px; }
 #selectionMenu button:hover { background: var(--highlight); color: #271c15; border-radius: 5px; }
 </style>
 </head>
 <body>
 <div id="viewport"><article id="paper"></article><div id="tail" hidden></div></div>
-<div id="selectionMenu" hidden><button id="copy">复制</button><button id="find">全文搜索</button></div>
+<div id="selectionMenu" hidden>
+  <button type="button" class="mark-color" data-mark="yellow" style="--mark-color: #d79b12" aria-label="黄色高亮">●</button>
+  <button type="button" class="mark-color" data-mark="green" style="--mark-color: #54a364" aria-label="绿色高亮">●</button>
+  <button type="button" class="mark-color" data-mark="blue" style="--mark-color: #5198ce" aria-label="蓝色高亮">●</button>
+  <button type="button" class="mark-color" data-mark="pink" style="--mark-color: #ce6c91" aria-label="粉色高亮">●</button>
+  <button type="button" class="mark-color" data-mark="purple" style="--mark-color: #926aca" aria-label="紫色高亮">●</button>
+  <button type="button" data-mark="note">笔记</button>
+  <button id="copy">复制</button><button id="find">全文搜索</button>
+</div>
 <script>
 'use strict';
 const viewport = document.getElementById('viewport');
@@ -64,8 +81,12 @@ let layoutFrame, scrollFrame, imageFrame, dragTime = 0, wheelDistance = 0, wheel
 let layoutWidth = 0, layoutHeight = 0;
 let suppressedTop = null, activeMatchLength = 0;
 let touchStart = null, lastTouchTurn = 0;
+let mouseStart = null, mouseDragged = false;
 let bookSession = null;
-function topInset() { return config?.mobile ? 19 : 28; }
+let readerMarks = [];
+let menuSelection = null;
+const markColors = ["yellow", "green", "blue", "pink", "purple"];
+function topInset() { return config?.mobile ? 19 : 14; }
 
 function scrollSurface() {
   return document.documentElement.classList.contains('document-scroll')
@@ -90,6 +111,35 @@ function point(offset) {
   const line = lines[lineIndex(offset)];
   const node = line.element.classList.contains('illustration') ? line.element.firstChild.firstChild : line.element.firstChild;
   return [node, Math.max(0, Math.min(node.length, offset - line.offset))];
+}
+
+function renderMarks() {
+  if (!CSS.highlights) return;
+  for (const color of markColors) CSS.highlights.delete('mark-' + color);
+  if (!lines.length) return;
+  const groups = new Map();
+  for (const mark of readerMarks) {
+    const start = Math.max(mark.start, rangeStart);
+    const end = Math.min(mark.end, rangeEnd);
+    if (end <= start) continue;
+    const range = new Range();
+    range.setStart(...point(start));
+    range.setEnd(...point(end));
+    if (!groups.has(mark.color)) groups.set(mark.color, new Highlight());
+    groups.get(mark.color).add(range);
+  }
+  for (const [color, highlights] of groups) CSS.highlights.set('mark-' + color, highlights);
+}
+
+function selectionOffset(node, offset) {
+  if (node === paper) return Number(paper.children[offset]?.dataset.offset ?? rangeEnd);
+  const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  const paragraph = element?.closest('p[data-offset]');
+  if (!paragraph || !paper.contains(paragraph) || paragraph.classList.contains('illustration')) return null;
+  const prefix = new Range();
+  prefix.setStart(paragraph, 0);
+  prefix.setEnd(node, offset);
+  return Number(paragraph.dataset.offset) + Math.min(prefix.toString().length, Number(paragraph.dataset.length));
 }
 
 function rectAt(offset) {
@@ -173,7 +223,11 @@ function layout(offset, matchLength = 0, pageTurn = false) {
   tail.hidden = true;
   paper.style.maxWidth = config.paged ? 'none' : config.width + 'px';
   paper.style.columnCount = config.paged ? columns : 'auto';
-  paper.style.paddingBottom = config.paged ? '32px' : 'min(42vh, 320px)';
+  if (config.mobile) {
+    paper.style.paddingBottom = config.paged ? '6px' : '16px';
+  } else {
+    paper.style.paddingBottom = config.paged ? '32px' : 'min(42vh, 320px)';
+  }
   pages = config.paged ? Math.floor(columnAt(Math.max(rangeStart, rangeEnd - 1)) / columns) + 1 : 1;
   if (config.paged) {
     tail.style.left = (pages * width - 1) + 'px';
@@ -219,8 +273,11 @@ window.reader = {
     layoutWidth = layoutHeight = dragTime = wheelTime = wheelDistance = lastTouchTurn = 0;
     pages = columns = 1;
     suppressedTop = touchStart = null;
+    mouseStart = null;
+    mouseDragged = false;
     requestingWindow = false;
     paper.replaceChildren();
+    this.setMarks([]);
     menu.hidden = tail.hidden = true;
     CSS.highlights?.delete('found');
     getSelection()?.removeAllRanges();
@@ -240,6 +297,8 @@ window.reader = {
     let offset = start;
     lines = text.split('\n').map(text => {
       const element = document.createElement('p');
+      element.dataset.offset = offset;
+      element.dataset.length = text.length;
       if (!text.trim()) element.classList.add('empty');
       if (headingOffsets.has(offset)) element.classList.add('heading');
       if (Object.hasOwn(illustrations, offset)) {
@@ -267,9 +326,15 @@ window.reader = {
       return line;
     });
     paper.replaceChildren(fragment);
+    renderMarks();
+  },
+  setMarks(marks) {
+    readerMarks = marks;
+    renderMarks();
   },
   apply(settings, offset, matchLength, pageTurn = false) {
     config = settings;
+    menu.classList.toggle('mac-marks', !settings.mobile);
     for (const [key, value] of Object.entries(settings.colors)) {
       document.documentElement.style.setProperty('--' + key, value);
     }
@@ -301,6 +366,7 @@ window.reader = {
     report(false);
   },
   turn(direction) { goToPage(currentPage + direction); },
+  goToPage,
   resize
 };
 
@@ -400,7 +466,7 @@ viewport.addEventListener('touchend', event => {
 
 viewport.addEventListener('click', event => {
   if (!config || event.button !== 0 || event.metaKey || event.ctrlKey || String(getSelection()).trim() ||
-      (lastTouchTurn && performance.now() - lastTouchTurn < 350)) return;
+      (!config.mobile && mouseDragged) || (lastTouchTurn && performance.now() - lastTouchTurn < 350)) return;
   if (config.mobile && config.paged && event.clientX < viewport.clientWidth * 0.22) goToPage(currentPage - 1);
   else if (config.mobile && config.paged && event.clientX > viewport.clientWidth * 0.78) goToPage(currentPage + 1);
   else post({type: 'tap'});
@@ -416,7 +482,15 @@ document.addEventListener('keydown', event => {
 });
 
 function showSelection(x, y) {
-  if (!String(getSelection()).trim()) return;
+  const selection = getSelection();
+  const text = String(selection);
+  if (!text.trim() || !selection.rangeCount) return;
+  const range = selection.getRangeAt(0);
+  menuSelection = {
+    text,
+    start: selectionOffset(range.startContainer, range.startOffset),
+    end: selectionOffset(range.endContainer, range.endOffset)
+  };
   menu.hidden = false;
   menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + 'px';
   menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + 'px';
@@ -424,9 +498,22 @@ function showSelection(x, y) {
 
 document.addEventListener('pointerdown', event => {
   if (!menu.contains(event.target)) menu.hidden = true;
+  mouseStart = !config?.mobile && event.pointerType === 'mouse' && event.button === 0
+    ? {x: event.clientX, y: event.clientY} : null;
+  mouseDragged = false;
 });
 
+function recordMouseDrag(event) {
+  if (mouseStart && Math.hypot(event.clientX - mouseStart.x, event.clientY - mouseStart.y) > 4) {
+    mouseDragged = true;
+  }
+}
+
+document.addEventListener('pointermove', recordMouseDrag);
+
 document.addEventListener('pointerup', event => {
+  recordMouseDrag(event);
+  mouseStart = null;
   if (event.button === 0 && config?.selection === 'automatic' && !menu.contains(event.target)) {
     requestAnimationFrame(() => showSelection(event.clientX + 8, event.clientY + 10));
   }
@@ -439,10 +526,18 @@ document.addEventListener('contextmenu', event => {
 });
 
 menu.addEventListener('mousedown', event => event.preventDefault());
+for (const button of menu.querySelectorAll('[data-mark]')) {
+  button.addEventListener('click', () => {
+    if (menuSelection?.start != null && menuSelection?.end > menuSelection.start) {
+      post({type: 'mark', start: menuSelection.start, end: menuSelection.end, color: button.dataset.mark});
+      getSelection()?.removeAllRanges();
+    }
+    menu.hidden = true;
+  });
+}
 for (const action of ['copy', 'find']) {
   document.getElementById(action).addEventListener('click', () => {
-    const text = String(getSelection());
-    if (text) post({type: action, text});
+    if (menuSelection?.text) post({type: action, text: menuSelection.text});
     menu.hidden = true;
   });
 }

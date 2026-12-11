@@ -19,6 +19,7 @@ struct MobileBookShelf: View {
     @State private var checkingSync = false
     @State private var assigningBook: Book?
     @State private var removingBook: Book?
+    @State private var titleEdit: BookTitleEdit?
     @State private var readerWarmup = ReaderWarmup()
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var searchFocused: Bool
@@ -178,6 +179,15 @@ struct MobileBookShelf: View {
                 .task { searchFocused = true }
             }
 
+            if let edit = titleEdit {
+                InlineBookTitleEditor(edit: edit, library: library) { titleEdit = nil }
+                    .id(edit.book.id)
+                    .padding(10)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 9))
+                    .padding(.horizontal, 19)
+                    .padding(.bottom, 6)
+            }
+
             if books.isEmpty {
                 emptyShelf.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -192,6 +202,9 @@ struct MobileBookShelf: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .onChange(of: Set(books.map(\.id))) { _, ids in
+            if let titleEdit, !ids.contains(titleEdit.book.id) { self.titleEdit = nil }
+        }
     }
 
     private var syncStatusButton: some View {
@@ -267,14 +280,23 @@ struct MobileBookShelf: View {
             }
         }
         .buttonStyle(.plain)
+        .overlay {
+            if titleEdit?.book.id == book.id {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(accent, lineWidth: 1.5)
+                    .padding(-3)
+                    .allowsHitTesting(false)
+            }
+        }
         .accessibilityLabel(book.title)
         .accessibilityValue("\(book.format.label)，\(availability.title)，\(book.fractionRead?.formatted(.percent.precision(.fractionLength(1))) ?? "在读")")
+        .accessibilityAction(named: Text("重命名图书")) { beginRename(book) }
         .contextMenu {
             if library.canExportToICloudDrive {
                 Button("导出到 iCloud Drive", systemImage: "icloud.and.arrow.up") {
                     Task { await library.exportToICloudDrive(book) }
                 }
             }
+            Button("重命名图书", systemImage: "pencil") { beginRename(book) }
             Button("移动到分类", systemImage: "folder") { assigningBook = book }
             let favorite = collections.isFavorite(book.id)
             Button(favorite ? "取消收藏" : "收藏", systemImage: favorite ? "star.slash" : "star") {
@@ -282,6 +304,11 @@ struct MobileBookShelf: View {
             }
             Button("删除图书", systemImage: "trash", role: .destructive) { removingBook = book }
         }
+    }
+
+    private func beginRename(_ book: Book) {
+        searchFocused = false
+        titleEdit = BookTitleEdit(book)
     }
 
     @ViewBuilder
@@ -415,6 +442,7 @@ struct MobileBookShelf: View {
     }
 
     private func openBook(_ book: Book) {
+        titleEdit = nil
         bookOpening?.cancel()
         if book.format == .pdf {
             bookOpening = nil

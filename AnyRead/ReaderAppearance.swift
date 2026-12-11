@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum ReaderTheme: String, CaseIterable, Identifiable {
-    case paper, sand, sage, fog, night
+    case paper, sand, sage, fog, charcoal, night
 
     var id: Self { self }
 
@@ -11,7 +11,15 @@ enum ReaderTheme: String, CaseIterable, Identifiable {
         case .sand: "暖砂"
         case .sage: "鼠尾草"
         case .fog: "雾灰"
+        case .charcoal: "深灰"
         case .night: "深夜"
+        }
+    }
+
+    var colorScheme: ColorScheme {
+        switch self {
+        case .charcoal, .night: .dark
+        default: .light
         }
     }
 
@@ -21,6 +29,7 @@ enum ReaderTheme: String, CaseIterable, Identifiable {
         case .sand: (0xf5eedf, 0x392e24, 0x795135, 0xece1cb, 0xe9bf6c)
         case .sage: (0xe8eee3, 0x26392e, 0x38634d, 0xdce7d8, 0xe8ce77)
         case .fog: (0xdfe5e8, 0x26323b, 0x355c73, 0xd0dbe1, 0xf0ce7e)
+        case .charcoal: (0x343638, 0xd0cdc7, 0xd5b89d, 0x414345, 0xd3b88b)
         case .night: (0x222827, 0xe9e4d8, 0xe2bd84, 0x303836, 0xe9c575)
         }
     }

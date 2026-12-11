@@ -14,6 +14,7 @@ final class Library {
         var pendingBooks: Set<String> = []
         var pendingProgress: Set<String> = []
         var bookmarks: [String: Bookmark]?
+        var readerMarks: [Book.ID: [ReaderMark]]?
         var pendingBookmarks: Set<String>?
         var didQueueDriveMigration: Bool?
         var progressTransfers: [Book.ID: ProgressTransfer]?
@@ -35,14 +36,26 @@ final class Library {
     private var progressUploadErrors: [Book.ID: String] = [:]
     private var localBookIDs: Set<Book.ID> = []
     private var activeBookDownloads: [Book.ID: Int] = [:]
-    @ObservationIgnored private var recentDocuments: [(id: Book.ID, document: TextDocument)] = []
+    @ObservationIgnored private var recentDocuments: [(id: Book.ID, title: String, document: TextDocument)] = []
 
     private var removedBookIDs: Set<Book.ID> { state.shelfChanges?.removedBookIDs ?? [] }
 
     var books: [Book] {
         let removed = removedBookIDs
         return state.books.filter { !removed.contains($0.id) }
+            .map(displayedBook)
             .sorted { ($0.progress?.updatedAt ?? $0.addedAt) > ($1.progress?.updatedAt ?? $1.addedAt) }
+    }
+
+    private func displayedBook(_ book: Book) -> Book {
+        guard let title = state.shelfChanges?.title(for: book.id) else { return book }
+        var displayed = book
+        displayed.title = title
+        return displayed
+    }
+
+    private func currentBook(_ book: Book) -> Book {
+        displayedBook(state.books.first(where: { $0.id == book.id }) ?? book)
     }
 
     private(set) var collections = ShelfCollections()
@@ -201,6 +214,17 @@ final class Library {
         }
     }
 
+    func renameBook(_ book: Book, to title: String) throws {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !removedBookIDs.contains(book.id),
+              let original = state.books.first(where: { $0.id == book.id }) else { throw ReaderError.removedBook }
+        guard !title.isEmpty, title != displayedBook(original).title else { return }
+        var changes = state.shelfChanges ?? ShelfCollectionChanges()
+        changes.setTitle(title, for: book.id)
+        try storeShelf(changes, pending: true)
+        scheduleUpload()
+    }
+
     private func clearRemovedFiles(_ ids: Set<Book.ID>) {
         guard !ids.isEmpty else { return }
         localBookIDs.subtract(ids)
@@ -229,7 +253,7 @@ final class Library {
         let previousState = state
         let existing = state.books.first(where: { $0.id == book.id })
         let restore = removedBookIDs.contains(book.id)
-        if let existing, !restore { return existing }
+        if let existing, !restore { return displayedBook(existing) }
         if existing == nil { state.books.append(book) }
         state.pendingBooks.insert(book.id)
         do {
@@ -245,17 +269,19 @@ final class Library {
             throw error
         }
         scheduleUpload()
-        return existing ?? book
+        return displayedBook(existing ?? book)
     }
 
     func openDocument(_ book: Book, downloadProgress: BookDownloadObserver? = nil) async throws -> (Book, TextDocument) {
         guard !removedBookIDs.contains(book.id) else { throw ReaderError.removedBook }
-        if let cachedIndex = recentDocuments.firstIndex(where: { $0.id == book.id }) {
+        let current = currentBook(book)
+        if let cachedIndex = recentDocuments.firstIndex(where: { $0.id == current.id && $0.title == current.title }) {
             let cached = recentDocuments.remove(at: cachedIndex)
             recentDocuments.insert(cached, at: 0)
-            return (state.books.first(where: { $0.id == book.id }) ?? book, cached.document)
+            return (current, cached.document)
         }
         let file = try await localFile(for: book, downloadProgress: downloadProgress)
+        let book = currentBook(book)
         let load = Task.detached(priority: .userInitiated) {
             #if os(iOS)
             let source = BookReadingCache.Source(file)
@@ -278,21 +304,21 @@ final class Library {
         try Task.checkCancellation()
         guard !removedBookIDs.contains(book.id) else { throw ReaderError.removedBook }
         recordTextLength(document.length, for: book.id)
-        remember(document, for: book.id)
-        return (state.books.first(where: { $0.id == book.id }) ?? book, document)
+        remember(document, for: book)
+        return (currentBook(book), document)
     }
 
-    private func remember(_ document: TextDocument, for id: Book.ID) {
+    private func remember(_ document: TextDocument, for book: Book) {
         #if os(iOS)
-        recentDocuments.removeAll { $0.id == id }
-        recentDocuments.insert((id, document), at: 0)
+        recentDocuments.removeAll { $0.id == book.id }
+        recentDocuments.insert((book.id, book.title, document), at: 0)
         // Retain several recent books without letting a large library consume unbounded memory.
         while recentDocuments.count > 4 || (recentDocuments.count > 1 &&
             recentDocuments.reduce(0, { $0 + $1.document.length }) > 16_000_000) {
             recentDocuments.removeLast()
         }
         #else
-        recentDocuments = [(id, document)]
+        recentDocuments = [(book.id, book.title, document)]
         #endif
     }
 
@@ -318,7 +344,7 @@ final class Library {
         guard let driveContainerID else { return }
         do {
             let file = try await localFile(for: book)
-            let title = book.title
+            let title = currentBook(book).title
             let name = try await Task.detached(priority: .userInitiated) {
                 try ICloudDrive.export(file: file, title: title, format: book.format, containerID: driveContainerID)
             }.value
@@ -417,6 +443,27 @@ final class Library {
             return date.formatted(.dateTime.hour().minute().second())
         }
         return date.formatted(.dateTime.month().day().hour().minute())
+    }
+
+    func readerMarks(for bookID: Book.ID) -> [ReaderMark] {
+        state.readerMarks?[bookID] ?? []
+    }
+
+    func setReaderMark(_ mark: ReaderMark, for bookID: Book.ID, removing: Bool = false) {
+        guard !removedBookIDs.contains(bookID) else { return }
+        let previous = state.readerMarks
+        var marks = readerMarks(for: bookID)
+        marks.removeAll { $0.id == mark.id }
+        if !removing { marks.append(mark) }
+        marks.sort { $0.offset < $1.offset }
+        state.readerMarks = previous ?? [:]
+        state.readerMarks?[bookID] = marks.isEmpty ? nil : marks
+        do {
+            try persist()
+        } catch {
+            state.readerMarks = previous
+            self.error = error.localizedDescription
+        }
     }
 
     func bookmarks(for bookID: String) -> [Bookmark] {

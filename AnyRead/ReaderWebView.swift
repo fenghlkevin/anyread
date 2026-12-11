@@ -27,7 +27,15 @@ struct ReaderJump: Equatable {
 
 struct ReaderTurn: Equatable {
     let id = UUID()
-    let direction: Int
+    enum Target: Equatable {
+        case relative(Int)
+        case page(Int)
+    }
+
+    let target: Target
+
+    init(direction: Int) { target = .relative(direction) }
+    init(page: Int) { target = .page(page) }
 }
 
 struct ReaderLayout: Equatable, Encodable {
@@ -55,6 +63,8 @@ struct ReaderWebView: ReaderRepresentable {
     var onTap: (() -> Void)?
     var onReady: (() -> Void)?
     var warmup: ReaderWarmup?
+    var marks: [ReaderMark] = []
+    var onMark: ((Range<Int>, ReaderMarkColor?) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -162,6 +172,7 @@ struct ReaderWebView: ReaderRepresentable {
         private var loadedRange: Range<Int>?
         private var loadedDisplay: TextDocument.DisplayRange?
         private var loadingContent = false
+        private var lastMarks: [ReaderMark] = []
         private var windowRequest: Int?
         private var pageRequest: Int?
 
@@ -203,6 +214,14 @@ struct ReaderWebView: ReaderRepresentable {
             guard attached, let document = parent.document else { return }
             if !didReportPosition && startupCheck == nil { checkStartup(in: webView) }
             guard ready, !loadingContent else { return }
+            if lastMarks != parent.marks {
+                lastMarks = parent.marks
+                let marks: [[String: Any]] = lastMarks.map {
+                    ["start": $0.offset, "end": $0.offset + $0.length, "color": $0.color.rawValue]
+                }
+                webView.callAsyncJavaScript("window.reader.setMarks(marks)", arguments: ["marks": marks],
+                                            in: nil, in: .page, completionHandler: nil)
+            }
             let newJump = lastJump != parent.jump
             let layoutChanged = lastLayout != parent.layout
             let offset = newJump ? parent.jump.offset : parent.currentOffset
@@ -250,11 +269,18 @@ struct ReaderWebView: ReaderRepresentable {
             }
             lastJump = parent.jump
             if let turn = parent.turn, lastTurn != turn {
-                webView.callAsyncJavaScript(
-                    "window.reader.turn(direction)",
-                    arguments: ["direction": turn.direction],
-                    in: nil, in: .page, completionHandler: nil
-                )
+                switch turn.target {
+                case .relative(let direction):
+                    webView.callAsyncJavaScript(
+                        "window.reader.turn(direction)",
+                        arguments: ["direction": direction], in: nil, in: .page, completionHandler: nil
+                    )
+                case .page(let page):
+                    webView.callAsyncJavaScript(
+                        "window.reader.goToPage(page)",
+                        arguments: ["page": page - 1], in: nil, in: .page, completionHandler: nil
+                    )
+                }
                 lastTurn = turn
             }
         }
@@ -383,6 +409,11 @@ struct ReaderWebView: ReaderRepresentable {
                 parent.onTap?()
             case "find":
                 if let text = body["text"] as? String { parent.onSearch(text) }
+            case "mark":
+                guard let start = body["start"] as? Int, let end = body["end"] as? Int,
+                      let document = parent.document, start >= 0, end > start, end <= document.length else { return }
+                let color = (body["color"] as? String).flatMap(ReaderMarkColor.init(rawValue:))
+                parent.onMark?(start..<end, color)
             default:
                 break
             }

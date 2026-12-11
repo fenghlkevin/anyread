@@ -109,14 +109,16 @@ struct TextDocument: @unchecked Sendable {
         return forward ? NSMaxRange(cluster) : cluster.location
     }
 
-    func chapter(at offset: Int) -> TextChapter {
+    func chapter(at offset: Int) -> TextChapter { chapters[chapterIndex(at: offset)] }
+
+    func chapterIndex(at offset: Int) -> Int {
         var low = 0
         var high = chapters.count
         while low + 1 < high {
             let middle = (low + high) / 2
             if chapters[middle].id <= offset { low = middle } else { high = middle }
         }
-        return chapters[low]
+        return low
     }
 
     func excerpt(at offset: Int, context: Int = 45, matchLength: Int = 0) -> String {
@@ -125,6 +127,14 @@ struct TextDocument: @unchecked Sendable {
         guard upper > lower else { return "" }
         let range = source.rangeOfComposedCharacterSequences(for: NSRange(location: lower, length: upper - lower))
         return source.substring(with: range).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    func selectedExcerpt(offset: Int, length: Int) -> String {
+        guard offset >= 0, offset < self.length, length > 0 else { return "" }
+        let range = NSRange(location: offset, length: min(length, self.length - offset, 160))
+        let composed = source.rangeOfComposedCharacterSequences(for: range)
+        let excerpt = source.substring(with: composed).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return length > composed.length ? excerpt + "…" : excerpt
     }
 
     func matches(_ query: String) -> [TextMatch] {

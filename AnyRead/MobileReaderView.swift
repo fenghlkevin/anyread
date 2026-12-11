@@ -84,7 +84,7 @@ struct MobileReaderView: View {
         .background(theme.paper.ignoresSafeArea())
         .foregroundStyle(theme.ink)
         .tint(theme.accent)
-        .environment(\.colorScheme, theme == .night ? .dark : .light)
+        .environment(\.colorScheme, theme.colorScheme)
         .toolbar(.hidden, for: .navigationBar)
         .overlay(alignment: .topLeading) {
             if !readerReady || failure != nil {
@@ -123,31 +123,35 @@ struct MobileReaderView: View {
 
     private func reader(_ document: TextDocument?) -> some View {
         let attempt = rendererAttempt
-        return ReaderWebView(
-            document: document, layout: layout, jump: jump ?? opening.initialJump,
-            turn: turn, currentOffset: position.offset,
-            onPosition: { if rendererAttempt == attempt { updatePosition($0) } },
-            onSearch: { text in query = text; showContents(.search) },
-            onError: { error in
-                if rendererAttempt == attempt { handleRendererError(error) }
-            },
-            onTap: {
-                if showsAppearance { setAppearanceVisible(false) }
-                else { setControlsVisible(true) }
-            },
-            onReady: {
-                guard rendererAttempt == attempt, failure == nil else { return }
-                readerReady = true
-                Task { await library.synchronize() }
-            },
-            warmup: attempt == 0 ? readerWarmup : nil
-        )
-        .id(attempt)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        return VStack(spacing: 0) {
+            readingStatus(document, header: true)
+            ReaderWebView(
+                document: document, layout: layout, jump: jump ?? opening.initialJump,
+                turn: turn, currentOffset: position.offset,
+                onPosition: { if rendererAttempt == attempt { updatePosition($0) } },
+                onSearch: { text in query = text; showContents(.search) },
+                onError: { error in
+                    if rendererAttempt == attempt { handleRendererError(error) }
+                },
+                onTap: {
+                    if showsAppearance { setAppearanceVisible(false) }
+                    else { setControlsVisible(true) }
+                },
+                onReady: {
+                    guard rendererAttempt == attempt, failure == nil else { return }
+                    readerReady = true
+                    Task { await library.synchronize() }
+                },
+                warmup: attempt == 0 ? readerWarmup : nil
+            )
+            .id(attempt)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            readingStatus(document, header: false)
+        }
         .overlay {
             if showsControls, let document {
                 ZStack {
-                    Color.black.opacity(theme == .night ? 0.27 : 0.12)
+                    Color.black.opacity(theme.colorScheme == .dark ? 0.27 : 0.12)
                         .ignoresSafeArea()
                         .onTapGesture { setControlsVisible(false) }
                         .accessibilityHidden(true)
@@ -174,7 +178,38 @@ struct MobileReaderView: View {
         .accessibilityAction(named: "显示阅读菜单") { setControlsVisible(true) }
         .foregroundStyle(theme.ink)
         .tint(theme.accent)
-        .environment(\.colorScheme, theme == .night ? .dark : .light)
+        .environment(\.colorScheme, theme.colorScheme)
+    }
+
+    private func readingStatus(_ document: TextDocument?, header: Bool) -> some View {
+        HStack {
+            if let document, readerReady {
+                if header {
+                    Text(document.chapter(at: position.offset).title)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                } else {
+                    Spacer(minLength: 0)
+                    if mode == .paged {
+                        let segmented = position.hasPreviousSection || position.hasNextSection
+                        Text(segmented ? "本段 \(position.page) / \(position.pages)" : "\(position.page) / \(position.pages)")
+                            .accessibilityLabel(segmented ? "本段第 \(position.page) 页，共 \(position.pages) 页"
+                                                : "第 \(position.page) 页，共 \(position.pages) 页")
+                    } else {
+                        let chapter = document.chapterIndex(at: position.offset) + 1
+                        Text("\(chapter) / \(document.chapters.count) 章")
+                            .accessibilityLabel("第 \(chapter) 章，共 \(document.chapters.count) 章")
+                    }
+                }
+            }
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(theme.ink.opacity(0.58))
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, minHeight: header ? 22 : 16)
+        .opacity(showsControls || showsAppearance ? 0 : 1)
+        .accessibilityHidden(showsControls || showsAppearance)
+        .allowsHitTesting(false)
     }
 
     private func readerHeader(_ document: TextDocument) -> some View {
@@ -328,21 +363,24 @@ struct MobileReaderView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(choice.name)
                         .accessibilityAddTraits(theme == choice ? .isSelected : [])
                     }
                 }
             }
             .scrollIndicators(.hidden)
             .frame(height: swatchRowHeight)
-            HStack(spacing: 14) {
-                Stepper(value: $fontSize, in: 14...42, step: 1) {
-                    Text("字号 \(Int(fontSize))").monospacedDigit()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    fontSizeControls
+                    Spacer(minLength: 0)
+                    moreTypographyButton
                 }
-                Button("更多排版") {
-                    setAppearanceVisible(false)
-                    sheet = .typography
+                VStack(alignment: .leading, spacing: 4) {
+                    fontSizeControls
+                    moreTypographyButton
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .fixedSize()
             }
             .font(.subheadline)
         }
@@ -356,6 +394,31 @@ struct MobileReaderView: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 5)
         .accessibilityElement(children: .contain)
+    }
+
+    private var fontSizeControls: some View {
+        HStack(spacing: 9) {
+            Text("字号 \(Int(fontSize))")
+                .monospacedDigit()
+                .fixedSize()
+            HStack(spacing: 0) {
+                icon("minus", "减小字号") { fontSize = max(14, fontSize - 1) }
+                    .disabled(fontSize <= 14)
+                Rectangle().fill(theme.ink.opacity(0.15)).frame(width: 1, height: 20)
+                icon("plus", "增大字号") { fontSize = min(42, fontSize + 1) }
+                    .disabled(fontSize >= 42)
+            }
+            .background(theme.ink.opacity(0.09), in: Capsule())
+        }
+    }
+
+    private var moreTypographyButton: some View {
+        Button("更多排版") {
+            setAppearanceVisible(false)
+            sheet = .typography
+        }
+        .fixedSize()
+        .frame(minHeight: 44)
     }
 
     private var typography: some View {

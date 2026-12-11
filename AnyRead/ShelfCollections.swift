@@ -73,10 +73,22 @@ struct ShelfCollectionChanges: Codable, Equatable, Sendable {
     private var assignments: [Book.ID: Change<UUID?>] = [:]
     private var favorites: [Book.ID: Change<Bool>] = [:]
     private var removals: [Book.ID: Change<Bool>]?
+    private var bookTitles: [Book.ID: Change<String>]?
 
-    var isEmpty: Bool { groups.isEmpty && assignments.isEmpty && favorites.isEmpty && (removals ?? [:]).isEmpty }
+    var isEmpty: Bool {
+        groups.isEmpty && assignments.isEmpty && favorites.isEmpty
+            && removals?.isEmpty != false && bookTitles?.isEmpty != false
+    }
     var collections: ShelfCollections { projection().shelf }
     var removedBookIDs: Set<Book.ID> { Set((removals ?? [:]).filter { $0.value.value }.keys) }
+
+    func title(for id: Book.ID) -> String? { bookTitles?[id]?.value }
+
+    mutating func setTitle(_ title: String, for id: Book.ID) {
+        let change = Change(value: title, revision: nextRevision())
+        if bookTitles == nil { bookTitles = [:] }
+        bookTitles?[id] = change
+    }
 
     mutating func setRemoved(_ removed: Bool, for id: Book.ID) {
         guard (removals?[id]?.value ?? false) != removed else { return }
@@ -136,6 +148,10 @@ struct ShelfCollectionChanges: Codable, Equatable, Sendable {
             if removals == nil { removals = [:] }
             removals?.merge(remoteRemovals) { $0.revision < $1.revision ? $1 : $0 }
         }
+        if let remoteTitles = remote.bookTitles {
+            if bookTitles == nil { bookTitles = [:] }
+            bookTitles?.merge(remoteTitles) { $0.revision < $1.revision ? $1 : $0 }
+        }
     }
 
     private func nextRevision() -> Revision {
@@ -143,7 +159,8 @@ struct ShelfCollectionChanges: Codable, Equatable, Sendable {
         let dates = [groups.values.map(\.revision.date).max(),
                      assignments.values.map(\.revision.date).max(),
                      favorites.values.map(\.revision.date).max(),
-                     removals?.values.map(\.revision.date).max()]
+                     removals?.values.map(\.revision.date).max(),
+                     bookTitles?.values.map(\.revision.date).max()]
         let latest = dates.compactMap { $0 }.max() ?? .distantPast
         return Revision(date: max(Date(), latest.addingTimeInterval(0.001)), id: UUID())
     }

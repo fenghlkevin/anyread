@@ -8,7 +8,6 @@ struct MacBookShelf: View {
     @AppStorage("MacShelfOrder") private var order = Order.recent
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
     @State private var filter = Filter.all
     @State private var search = ""
     @State private var selectedID: Book.ID?
@@ -16,12 +15,12 @@ struct MacBookShelf: View {
     @State private var isReading = false
     @State private var showsReaderSurface = false
     @State private var transitionID = UUID()
-    @State private var readerWarmup = ReaderWarmup()
     @State private var importing = false
     @State private var nameEditor: NameEditor?
     @State private var categoryName = ""
     @State private var removing: ShelfCollection?
     @State private var removingBook: Book?
+    @State private var titleEdit: BookTitleEdit?
 
     private enum Filter: Hashable {
         case all, uncategorized, favorites, reading, unread, collection(UUID)
@@ -63,7 +62,6 @@ struct MacBookShelf: View {
     var body: some View {
         let books = library.books
         let openBook = books.first { $0.id == openID }
-        let canWarmReader = scenePhase == .active && openID == nil && books.contains { $0.format != .pdf }
         return ZStack {
             if let openBook {
                 Group {
@@ -74,7 +72,7 @@ struct MacBookShelf: View {
                             Color(nsColor: .windowBackgroundColor)
                         }
                     } else {
-                        MacReaderView(book: openBook, library: library, readerWarmup: readerWarmup,
+                        MacReaderView(book: openBook, library: library,
                                       showsSurface: showsReaderSurface, onClose: closeBook)
                     }
                 }
@@ -105,14 +103,6 @@ struct MacBookShelf: View {
                         .help("返回书架 (⌘[)")
                 }
             }
-        }
-        .task(id: canWarmReader) {
-            guard canWarmReader else { return }
-            await Task.yield()
-            if !Task.isCancelled { readerWarmup.prepare() }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { readerWarmup.discard() }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: BookFormat.importTypes,
                       allowsMultipleSelection: true) { result in
@@ -170,6 +160,9 @@ struct MacBookShelf: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(canvasColor)
+            .onChange(of: Set(shown.map(\.id))) { _, ids in
+                if let titleEdit, !ids.contains(titleEdit.book.id) { self.titleEdit = nil }
+            }
         }
         .tint(accent)
     }
@@ -300,6 +293,7 @@ struct MacBookShelf: View {
                     Button("打开", systemImage: "book") { open(book) }
                         .buttonStyle(.bordered)
                         .keyboardShortcut(.return, modifiers: [])
+                        .disabled(titleEdit != nil)
                 }
             }
             HStack(spacing: 17) {
@@ -362,7 +356,19 @@ struct MacBookShelf: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    @ViewBuilder
     private func card(_ book: Book, collections: ShelfCollections) -> some View {
+        if let edit = titleEdit, edit.book.id == book.id {
+            cardContents(book, collections: collections) {
+                InlineBookTitleEditor(edit: edit, library: library) { titleEdit = nil }
+            }
+        } else {
+            bookCard(book, collections: collections)
+        }
+    }
+
+    private func cardContents<Caption: View>(_ book: Book, collections: ShelfCollections,
+                                             @ViewBuilder caption: () -> Caption) -> some View {
         let selected = book.id == selectedID
         let favorite = collections.isFavorite(book.id)
         let availability = library.availability(of: book)
@@ -389,19 +395,30 @@ struct MacBookShelf: View {
                 .frame(width: coverWidth, height: 170)
                 .accessibilityHidden(true)
 
-            Text(book.title)
-                .font(.system(size: 14, weight: .medium))
-                .lineLimit(2, reservesSpace: true)
+            caption()
                 .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .padding(6)
         .background(selected ? accent.opacity(0.09) : .clear, in: .rect(cornerRadius: 8))
         .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? accent.opacity(0.38) : .clear) }
         .contentShape(Rectangle())
+    }
+
+    private func bookCard(_ book: Book, collections: ShelfCollections) -> some View {
+        let selected = book.id == selectedID
+        let favorite = collections.isFavorite(book.id)
+        let availability = library.availability(of: book)
+        return cardContents(book, collections: collections) {
+            Text(book.title)
+                .font(.system(size: 14, weight: .medium))
+                .lineLimit(2, reservesSpace: true)
+        }
         .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { action in
             switch action {
             case .first: open(book)
-            case .second: selectedID = book.id
+            case .second:
+                titleEdit = nil
+                selectedID = book.id
             }
         })
         .contextMenu {
@@ -411,6 +428,7 @@ struct MacBookShelf: View {
                 }
             }
             Button("打开图书", systemImage: "book") { open(book) }
+            Button("重命名图书", systemImage: "pencil") { beginRename(book) }
             Button(favorite ? "取消收藏" : "收藏", systemImage: favorite ? "star.slash" : "star") {
                 library.updateCollections { $0.toggleFavorite(book.id) }
             }
@@ -428,7 +446,13 @@ struct MacBookShelf: View {
         .accessibilityValue("\(book.format.label)，\(availability.title)，\(book.progress == nil ? "未阅读" : "继续阅读")")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { open(book) }
-        .help("双击打开 · 右键可收藏或移动分类")
+        .accessibilityAction(named: Text("重命名图书")) { beginRename(book) }
+        .help("双击打开 · 右键可重命名、收藏或移动分类")
+    }
+
+    private func beginRename(_ book: Book) {
+        selectedID = book.id
+        titleEdit = BookTitleEdit(book)
     }
 
     private func editCategory(_ editor: NameEditor) -> some View {
@@ -488,6 +512,7 @@ struct MacBookShelf: View {
 
     private func open(_ book: Book) {
         guard !isReading else { return }
+        titleEdit = nil
         let id = UUID()
         transitionID = id
         selectedID = book.id

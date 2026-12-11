@@ -5,10 +5,12 @@ import SwiftUI
 struct MacReaderView: View {
     let book: Book
     let library: Library
-    let readerWarmup: ReaderWarmup
     let showsSurface: Bool
     let onClose: () -> Void
 
+    @AppStorage("MacReaderTopBar") private var topBarVisible = true
+    @AppStorage("MacReaderBottomBar") private var bottomBarVisible = true
+    @AppStorage("MacReaderDirectory") private var directoryVisible = true
     @AppStorage("MacReaderTheme") private var theme = ReaderTheme.sand
     @AppStorage("ReaderFontSize") private var fontSize = 21.0
     @AppStorage("MacReaderMode") private var mode = ReaderMode.scroll
@@ -18,8 +20,8 @@ struct MacReaderView: View {
     @AppStorage("MacReaderLeading") private var leading = 1.75
     @AppStorage("MacReaderWidth") private var width = 1000
     @AppStorage("MacReaderSpread") private var spread = ReaderSpread.auto
-    @AppStorage("MacReaderSelectionMenu") private var selectionMenu = ReaderSelectionMenu.secondaryClick
-    @AppStorage("MacReaderDirectory") private var directoryVisible = true
+    @AppStorage("MacReaderSelectionMenu") private var selectionMenu = ReaderSelectionMenu.automatic
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var document: TextDocument?
     @State private var readerReady = false
@@ -31,19 +33,37 @@ struct MacReaderView: View {
     @State private var failure: String?
     @State private var retry = 0
     @State private var settingsVisible = false
-    @State private var appearanceVisible = false
     @State private var fullScreen = false
-    @State private var showsControls = false
     @State private var panel = Panel.chapters
     @State private var query = ""
     @State private var results: [TextMatch] = []
     @State private var searching = false
     @State private var selectedMatch: Int?
     @State private var sliderValue: Double?
+    @State private var locationDraft = ""
+    @State private var editingMark: ReaderMark?
+    @FocusState private var locationFocused: Bool
     @FocusState private var searchFocused: Bool
 
     private enum Panel {
-        case chapters, bookmarks, search
+        case chapters, bookmarks, notes, search
+    }
+
+    private let toolbarHeight: CGFloat = 50
+    private let statusBarHeight: CGFloat = 41
+    private let dividerHeight: CGFloat = 1
+    private let sidebarWidth: CGFloat = 216
+
+    private var topInset: CGFloat { toolbarHeight + dividerHeight }
+    private var bottomInset: CGFloat { statusBarHeight + dividerHeight }
+    private var readingColumnInset: CGFloat { (sidebarWidth + dividerHeight) / 2 }
+    private var readingColumnOffset: CGFloat { directoryVisible ? readingColumnInset : 0 }
+    private var readingColumnAnimation: Animation? { reduceMotion ? nil : chromeAnimation }
+    private var compactProgressVisible: Bool { !topBarVisible && !bottomBarVisible }
+    private var chromeAnimation: Animation { .easeInOut(duration: reduceMotion ? 0.12 : 0.24) }
+
+    private func chromeTransition(from edge: Edge) -> AnyTransition {
+        reduceMotion ? .opacity : .move(edge: edge).combined(with: .opacity)
     }
 
     private var layout: ReaderLayout {
@@ -74,7 +94,14 @@ struct MacReaderView: View {
             } else if let document {
                 reader(document)
                     .overlay {
-                        if !readerReady { loadingView }
+                        if !readerReady {
+                            loadingView
+                                .task {
+                                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                                    guard !Task.isCancelled, !readerReady, failure == nil else { return }
+                                    failure = "显示正文超时，请重试。"
+                                }
+                        }
                     }
             } else {
                 loadingView
@@ -88,6 +115,11 @@ struct MacReaderView: View {
             }
         }
         .task(id: query) { await search() }
+        .sheet(item: $editingMark) { mark in
+            if let document {
+                markEditor(mark, in: document)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
             if note.object as? NSWindow == NSApp.keyWindow { fullScreen = true }
         }
@@ -99,7 +131,8 @@ struct MacReaderView: View {
 
     private var loadingView: some View {
         BookLoadingView(downloading: document == nil && !library.hasLocalCopy(of: book) && library.hasSync,
-                        progress: downloadProgress, onCancel: onClose)
+                        progress: downloadProgress, onCancel: onClose,
+                        localMessage: document == nil ? "正在读取文件…" : "正在显示正文…")
             .background(theme.paper)
     }
 
@@ -109,116 +142,261 @@ struct MacReaderView: View {
             onPosition: updatePosition,
             onSearch: { text in showSearch(text) },
             onError: { failure = $0 },
-            onTap: { setControlsVisible(true) },
+            onTap: toggleBars,
             onReady: {
                 readerReady = true
                 Task { await library.synchronize() }
             },
-            warmup: readerWarmup
+            marks: library.readerMarks(for: book.id),
+            onMark: { range, color in addMark(range, color: color) }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay {
-            ZStack {
-                if showsControls {
-                    Color.black.opacity(theme == .night ? 0.27 : 0.12)
-                        .onTapGesture { setControlsVisible(false) }
-                        .accessibilityHidden(true)
-                }
-                VStack(spacing: 0) {
-                    controls(document)
-                    Divider().overlay(theme.ink.opacity(0.10))
+        .overlay(alignment: .bottom) {
+            if mode == .scroll {
+                LinearGradient(colors: [theme.paper.opacity(0), theme.paper],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 14)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        // Move the reading column without changing WebKit's viewport size.
+        .padding(.horizontal, readingColumnInset)
+        .offset(x: readingColumnOffset)
+        .animation(readingColumnAnimation, value: directoryVisible)
+        .padding(.top, topInset)
+        .padding(.bottom, bottomInset)
+        .overlay(alignment: .leading) {
+            ZStack(alignment: .leading) {
+                if directoryVisible {
                     HStack(spacing: 0) {
-                        if directoryVisible && showsControls {
-                            sidePanel(document)
-                                .frame(width: 216)
-                                .background(theme.paper)
-                            Rectangle().fill(theme.ink.opacity(0.12)).frame(width: 1)
-                        }
-                        Spacer(minLength: 0)
+                        sidePanel(document)
+                            .frame(width: sidebarWidth)
+                            .background(theme.panel)
+                        Divider().frame(width: dividerHeight)
                     }
-                    .frame(maxHeight: .infinity)
-                    Divider().overlay(theme.ink.opacity(0.10))
-                    statusBar(document).background(theme.paper)
+                    .transition(chromeTransition(from: .leading))
                 }
-                .opacity(showsControls ? 1 : 0)
-                .allowsHitTesting(showsControls)
-                .accessibilityHidden(!showsControls)
             }
+            .frame(width: sidebarWidth + dividerHeight, alignment: .leading)
+            .frame(maxHeight: .infinity)
+            .clipped()
+            .animation(chromeAnimation, value: directoryVisible)
+            .allowsHitTesting(directoryVisible)
         }
-        .overlay(alignment: .topTrailing) {
-            if !showsControls {
-                icon("ellipsis", "显示阅读菜单") { setControlsVisible(true) }
-                    .background(theme.panel, in: .rect(cornerRadius: 7))
-                    .padding(10)
+        // These overlays cover the sidebar at the edges without resizing its scroll view.
+        .overlay(alignment: .top) {
+            ZStack(alignment: .top) {
+                if topBarVisible {
+                    VStack(spacing: 0) {
+                        controls(document)
+                        Divider().frame(height: dividerHeight)
+                    }
+                    .transition(chromeTransition(from: .top))
+                    .zIndex(1)
+                } else if readerReady {
+                    compactChapter(document)
+                        .allowsHitTesting(false)
+                        .overlay(alignment: .trailing) {
+                            icon("chevron.down", "展开上下栏", action: toggleBars)
+                                .padding(.trailing, 14)
+                        }
+                        .transition(.opacity)
+                }
             }
+            .frame(height: topInset, alignment: .top)
+            .clipped()
+            .animation(chromeAnimation, value: topBarVisible)
         }
+        .overlay(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                if bottomBarVisible {
+                    VStack(spacing: 0) {
+                        Divider().frame(height: dividerHeight)
+                        statusBar(document)
+                    }
+                    .transition(chromeTransition(from: .bottom))
+                    .zIndex(1)
+                } else if compactProgressVisible {
+                    compactProgress(document)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .frame(height: bottomInset, alignment: .bottom)
+            .clipped()
+            .animation(chromeAnimation, value: bottomBarVisible)
+            .animation(chromeAnimation, value: compactProgressVisible)
+            .allowsHitTesting(bottomBarVisible)
+        }
+        .clipped()
         .foregroundStyle(theme.ink)
         .background(theme.paper)
         .tint(theme.accent)
     }
 
     private func controls(_ document: TextDocument) -> some View {
-        HStack(spacing: 10) {
-            icon(directoryVisible ? "sidebar.left" : "sidebar.leading",
-                 directoryVisible ? "隐藏目录" : "显示目录", active: directoryVisible) {
-                if panel != .chapters { panel = .chapters; directoryVisible = true }
-                else { directoryVisible.toggle() }
-            }
-            Picker("阅读模式", selection: $mode) {
-                ForEach(ReaderMode.allCases) { choice in Text(choice.name).tag(choice) }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
+        GeometryReader { geometry in
+            let showLabels = geometry.size.width >= 900
+            HStack(spacing: showLabels ? 13 : 7) {
+                HStack(spacing: 4) {
+                    let chaptersVisible = directoryVisible && panel == .chapters
+                    icon("sidebar.left", chaptersVisible ? "隐藏左侧目录" : "显示左侧目录",
+                         active: chaptersVisible) { togglePanel(.chapters) }
+                    icon("note.text", "笔记", active: directoryVisible && panel == .notes) {
+                        togglePanel(.notes)
+                    }
+                }
 
-            Spacer(minLength: 2)
+                separator
+                readingModeMenu
+                separator
 
-            icon("textformat.size", "配色与字号", active: appearanceVisible) { appearanceVisible.toggle() }
-                .popover(isPresented: $appearanceVisible, arrowEdge: .bottom) { appearance }
-            icon("slider.horizontal.3", "更多阅读设置", active: settingsVisible) { settingsVisible.toggle() }
-                .popover(isPresented: $settingsVisible, arrowEdge: .bottom) { settings }
+                HStack(spacing: 7) {
+                    if showLabels { toolbarLabel("配色") }
+                    themeControls
+                        .padding(.horizontal, 4)
+                        .frame(height: 30)
+                        .background(controlGroupBackground, in: RoundedRectangle(cornerRadius: 7))
+                }
+                HStack(spacing: 7) {
+                    if showLabels { toolbarLabel("字号") }
+                    fontSizeControls
+                }
 
-            separator
+                separator
+                icon("slider.horizontal.3", "更多阅读设置", active: settingsVisible,
+                     showsLabel: showLabels) { settingsVisible.toggle() }
+                    .popover(isPresented: $settingsVisible, arrowEdge: .bottom) { settings }
 
-            icon(currentBookmark == nil ? "bookmark" : "bookmark.fill",
-                 currentBookmark == nil ? "添加书签" : "移除当前位置书签",
-                 active: currentBookmark != nil) {
-                toggleBookmark(document)
+                Spacer(minLength: 6)
+                HStack(spacing: 5) {
+                    HStack(spacing: 0) {
+                        icon(currentBookmark == nil ? "bookmark" : "bookmark.fill",
+                             currentBookmark == nil ? "添加书签" : "移除当前位置书签",
+                             active: currentBookmark != nil) {
+                            toggleBookmark(document)
+                        }
+                        .keyboardShortcut("d", modifiers: .command)
+                        Rectangle().fill(theme.ink.opacity(0.16)).frame(width: 1, height: 14)
+                        icon("chevron.down", "书签列表", active: directoryVisible && panel == .bookmarks) {
+                            togglePanel(.bookmarks)
+                        }
+                    }
+                    .background(controlGroupBackground, in: RoundedRectangle(cornerRadius: 7))
+                    icon("magnifyingglass", "全文搜索", active: directoryVisible && panel == .search) {
+                        if directoryVisible && panel == .search { directoryVisible = false }
+                        else { showSearch() }
+                    }
+                    .keyboardShortcut("f", modifiers: .command)
+                }
+
+                separator
+                HStack(spacing: 4) {
+                    icon(fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                         fullScreen ? "退出全屏" : "进入全屏") {
+                        NSApp.keyWindow?.toggleFullScreen(nil)
+                    }
+                    icon("chevron.up", "收起上下栏", action: toggleBars)
+                }
             }
-            .keyboardShortcut("d", modifiers: .command)
-            icon("text.book.closed", "书签列表", active: directoryVisible && panel == .bookmarks) {
-                togglePanel(.bookmarks)
-            }
-            icon("magnifyingglass", "全文搜索", active: directoryVisible && panel == .search) {
-                if directoryVisible && panel == .search { directoryVisible = false }
-                else { showSearch() }
-            }
-            .keyboardShortcut("f", modifiers: .command)
-            icon(fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                 fullScreen ? "退出全屏" : "进入全屏") {
-                NSApp.keyWindow?.toggleFullScreen(nil)
-            }
-            icon("xmark", "收起阅读菜单") { setControlsVisible(false) }
-                .keyboardShortcut(.escape, modifiers: [])
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 50)
+        .frame(height: toolbarHeight)
         .background(theme.panel)
     }
 
+    private func toolbarLabel(_ label: String) -> some View {
+        Text(label)
+            .font(.caption)
+            .foregroundStyle(theme.ink.opacity(0.72))
+            .fixedSize()
+    }
+
+    private var controlGroupBackground: Color { theme.ink.opacity(0.065) }
+
+    private var fontSizeControls: some View {
+        HStack(spacing: 0) {
+            icon("textformat.size.smaller", "减小字号") { fontSize = max(14, fontSize - 1) }
+                .disabled(fontSize <= 14)
+            Text(fontSize, format: .number.precision(.fractionLength(0)))
+                .font(.caption.monospacedDigit())
+                .frame(minWidth: 24)
+                .accessibilityLabel("当前字号")
+            icon("textformat.size.larger", "增大字号") { fontSize = min(42, fontSize + 1) }
+                .disabled(fontSize >= 42)
+        }
+        .background(controlGroupBackground, in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private var readingModeMenu: some View {
+        Menu {
+            Picker("阅读模式", selection: $mode) {
+                Text("滚动模式").tag(ReaderMode.scroll)
+                Text("翻页模式").tag(ReaderMode.paged)
+            }
+            .pickerStyle(.inline)
+
+            if mode == .paged {
+                Divider()
+                Picker("翻页版式", selection: $spread) {
+                    ForEach(ReaderSpread.allCases) { choice in Text(choice.name).tag(choice) }
+                }
+                .pickerStyle(.inline)
+            }
+        } label: {
+            Label("阅读模式", systemImage: "rectangle.split.2x1")
+                .font(.caption.weight(.medium))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("阅读模式")
+        .accessibilityLabel("阅读模式")
+    }
+
+    private var themeControls: some View {
+        HStack(spacing: 4) {
+            ForEach(ReaderTheme.allCases) { choice in
+                Button { theme = choice } label: {
+                    Circle()
+                        .fill(choice.paper)
+                        .overlay { Circle().strokeBorder(theme.ink, lineWidth: theme == choice ? 2 : 0.5) }
+                        .frame(width: 15, height: 15)
+                        .frame(width: 21, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(choice.name)
+                .accessibilityLabel(choice.name)
+                .accessibilityAddTraits(theme == choice ? .isSelected : [])
+            }
+        }
+    }
+
+    private func toggleBars() {
+        let show = !topBarVisible
+        topBarVisible = show
+        bottomBarVisible = show
+    }
+
     private var separator: some View {
-        Rectangle().fill(theme.ink.opacity(0.15)).frame(width: 1, height: 19)
+        Rectangle().fill(theme.ink.opacity(0.20)).frame(width: 1, height: 18)
     }
 
     private func icon(_ symbol: String, _ label: String, active: Bool = false,
-                      action: @escaping () -> Void) -> some View {
+                      showsLabel: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(active ? theme.accent : theme.ink)
-                .frame(width: 31, height: 30)
-                .background(active ? theme.accent.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .medium))
+                if showsLabel { Text(label).font(.caption) }
+            }
+            .foregroundStyle(active ? theme.accent : theme.ink)
+            .padding(.horizontal, showsLabel ? 7 : 0)
+            .frame(minWidth: 31, minHeight: 30)
+            .background(active ? theme.accent.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .help(label)
@@ -226,10 +404,12 @@ struct MacReaderView: View {
     }
 
     private func sidePanel(_ document: TextDocument) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let chapterID = document.chapter(at: position.offset).id
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
                 panelTab("章节", .chapters)
                 panelTab("书签", .bookmarks)
+                panelTab("笔记", .notes)
                 panelTab("搜索", .search)
             }
             .padding(12)
@@ -241,7 +421,7 @@ struct MacReaderView: View {
                         LazyVStack(spacing: 4) {
                             ForEach(document.chapters) { chapter in
                                 panelRow(chapter.title, detail: percentage(chapter.id, in: document),
-                                         active: document.chapter(at: position.offset).id == chapter.id) {
+                                         active: chapterID == chapter.id) {
                                     go(to: chapter.id)
                                 }
                                 .id(chapter.id)
@@ -249,9 +429,11 @@ struct MacReaderView: View {
                         }
                         .padding(9)
                     }
-                    .onAppear { proxy.scrollTo(document.chapter(at: position.offset).id, anchor: .center) }
-                    .onChange(of: document.chapter(at: position.offset).id) { _, id in
-                        proxy.scrollTo(id, anchor: .center)
+                    .task(id: readerReady ? chapterID : nil) {
+                        guard readerReady else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(chapterID, anchor: .center)
                     }
                 }
             case .bookmarks:
@@ -277,12 +459,81 @@ struct MacReaderView: View {
                         .padding(9)
                     }
                 }
+            case .notes:
+                notesPanel(document)
             case .search:
                 searchPanel(document)
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background(theme.panel)
+    }
+
+    private func notesPanel(_ document: TextDocument) -> some View {
+        let marks = library.readerMarks(for: book.id)
+        return Group {
+            if marks.isEmpty {
+                panelMessage("没有高亮或笔记", detail: "划选正文后可添加高亮或笔记。", symbol: "highlighter")
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(marks) { mark in
+                            panelRow(document.selectedExcerpt(offset: mark.offset, length: mark.length),
+                                     detail: percentage(mark.offset, in: document),
+                                     subtitle: mark.note.isEmpty ? nil : mark.note,
+                                     active: false) {
+                                go(to: mark.offset)
+                            }
+                            .contextMenu {
+                                Button("编辑笔记") { editingMark = mark }
+                                Button("删除标注", role: .destructive) {
+                                    library.setReaderMark(mark, for: book.id, removing: true)
+                                }
+                            }
+                        }
+                    }
+                    .padding(9)
+                }
+            }
+        }
+    }
+
+    private func markEditor(_ mark: ReaderMark, in document: TextDocument) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("阅读笔记").font(.headline)
+            Text(document.selectedExcerpt(offset: mark.offset, length: mark.length))
+                .lineLimit(3)
+                .foregroundStyle(.secondary)
+            TextEditor(text: Binding(
+                get: { editingMark?.note ?? "" },
+                set: { editingMark?.note = $0 }
+            ))
+            .accessibilityLabel("笔记内容")
+            .frame(height: 100)
+            HStack {
+                Spacer()
+                Button("取消") { editingMark = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("保存笔记") {
+                    guard let updated = editingMark else { return }
+                    library.setReaderMark(updated, for: book.id)
+                    editingMark = nil
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 360)
+    }
+
+    private func addMark(_ range: Range<Int>, color: ReaderMarkColor?) {
+        let mark = ReaderMark(id: UUID(), offset: range.lowerBound, length: range.count,
+                              color: color ?? .yellow, note: "")
+        if color == nil {
+            editingMark = mark
+        } else {
+            library.setReaderMark(mark, for: book.id)
+        }
     }
 
     private func panelTab(_ title: String, _ tab: Panel) -> some View {
@@ -384,39 +635,6 @@ struct MacReaderView: View {
         }
     }
 
-    private var appearance: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("阅读外观").font(.headline)
-            HStack(spacing: 10) {
-                ForEach(ReaderTheme.allCases) { choice in
-                    Button { theme = choice } label: {
-                        VStack(spacing: 5) {
-                            Circle().fill(choice.paper)
-                                .overlay { Circle().strokeBorder(choice.accent, lineWidth: theme == choice ? 2 : 1) }
-                                .overlay {
-                                    if theme == choice {
-                                        Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(choice.accent)
-                                    }
-                                }
-                                .frame(width: 29, height: 29)
-                            Text(choice.name).font(.caption2)
-                        }
-                        .frame(width: 46)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(theme == choice ? .isSelected : [])
-                }
-            }
-            Divider()
-            Stepper(value: $fontSize, in: 14...42, step: 1) {
-                Text("字号  \(Int(fontSize))").monospacedDigit()
-            }
-        }
-        .padding(17)
-        .frame(width: 300)
-        .foregroundStyle(Color.primary)
-    }
-
     private var settings: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text("排版与操作").font(.headline)
@@ -448,6 +666,12 @@ struct MacReaderView: View {
             Picker("文字划选菜单", selection: $selectionMenu) {
                 ForEach(ReaderSelectionMenu.allCases) { choice in Text(choice.name).tag(choice) }
             }
+            Divider()
+            Toggle("显示顶部工具栏", isOn: $topBarVisible)
+                .onChange(of: topBarVisible) { _, visible in
+                    if !visible { settingsVisible = false }
+                }
+            Toggle("显示底部进度栏", isOn: $bottomBarVisible)
         }
         .padding(17)
         .frame(width: 330)
@@ -456,20 +680,40 @@ struct MacReaderView: View {
 
     private func statusBar(_ document: TextDocument) -> some View {
         HStack(spacing: 10) {
-            if mode == .paged {
-                icon("chevron.left", "上一页") { turn = ReaderTurn(direction: -1) }
-                    .disabled(position.page <= 1)
-                Text("\(position.page) / \(position.pages)")
-                    .monospacedDigit()
-                    .fixedSize()
-                    .accessibilityLabel("第 \(position.page) 页，共 \(position.pages) 页")
-                icon("chevron.right", "下一页") { turn = ReaderTurn(direction: 1) }
-                    .disabled(position.page >= position.pages)
-            } else {
-                Text(document.chapter(at: position.offset).title)
-                    .lineLimit(1)
-                    .frame(maxWidth: 164, alignment: .leading)
+            let paged = mode == .paged
+            let location = paged ? position.page : document.chapterIndex(at: position.offset) + 1
+            let count = paged ? position.pages : document.chapters.count
+            let unit = paged ? "页" : "章"
+
+            icon("chevron.left", "上一" + unit) {
+                stepLocation(-1, from: location, in: document)
             }
+            .disabled(location <= 1)
+            TextField(paged ? "页码" : "章号", text: $locationDraft)
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 56)
+                .focused($locationFocused)
+                .onSubmit {
+                    submitLocation(current: location, count: count, in: document)
+                }
+                .onChange(of: locationFocused) { _, focused in
+                    if !focused { locationDraft = String(location) }
+                }
+                .onChange(of: location, initial: true) { _, current in
+                    if !locationFocused { locationDraft = String(current) }
+                }
+                .accessibilityLabel(paged ? "跳到页码" : "跳到章号")
+            Text("/ \(count)")
+                .monospacedDigit()
+                .fixedSize()
+                .accessibilityLabel("共 \(count) \(unit)")
+            icon("chevron.right", "下一" + unit) {
+                stepLocation(1, from: location, in: document)
+            }
+            .disabled(location >= count)
+
             Slider(value: Binding(
                 get: { sliderValue ?? Double(position.offset) },
                 set: { sliderValue = $0 }
@@ -490,13 +734,56 @@ struct MacReaderView: View {
         }
         .font(.caption)
         .padding(.horizontal, 13)
-        .frame(height: 41)
-        .background(theme.panel.opacity(0.56))
+        .frame(height: statusBarHeight)
+        .background(theme.panel)
     }
 
     private func percentage(_ offset: Int, in document: TextDocument) -> String {
-        let fraction = Double(offset) / Double(max(1, document.length - 1))
-        return min(1, max(0, fraction)).formatted(.percent.precision(.fractionLength(0)))
+        readingFraction(offset, in: document).formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private func readingFraction(_ offset: Int, in document: TextDocument) -> Double {
+        min(1, max(0, Double(offset) / Double(max(1, document.length - 1))))
+    }
+
+    private func compactChapter(_ document: TextDocument) -> some View {
+        Text(document.chapter(at: position.offset).title)
+            .font(.caption)
+            .lineLimit(1)
+            .foregroundStyle(theme.ink.opacity(0.66))
+            .frame(maxWidth: mode == .scroll ? CGFloat(width) : .infinity, alignment: .leading)
+            .padding(.horizontal, 36)
+            .frame(maxWidth: .infinity, minHeight: topInset, alignment: .center)
+            .padding(.horizontal, readingColumnInset)
+            .offset(x: readingColumnOffset)
+            .animation(readingColumnAnimation, value: directoryVisible)
+    }
+
+    private func compactProgress(_ document: TextDocument) -> some View {
+        let progress = percentage(position.offset, in: document)
+        let label = mode == .paged ? "\(position.page) / \(position.pages) · \(progress)" : progress
+        return VStack(alignment: .trailing, spacing: 8) {
+            Text(label)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(theme.ink.opacity(0.68))
+                .padding(.horizontal, 20)
+            GeometryReader { geometry in
+                Rectangle().fill(theme.ink.opacity(0.12))
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(theme.accent.opacity(0.72))
+                            .frame(width: geometry.size.width * readingFraction(position.offset, in: document))
+                    }
+            }
+            .frame(height: 2)
+            .accessibilityHidden(true)
+        }
+        .padding(.bottom, 7)
+        .padding(.horizontal, readingColumnInset)
+        .offset(x: readingColumnOffset)
+        .animation(readingColumnAnimation, value: directoryVisible)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("阅读进度")
+        .accessibilityValue(label)
     }
 
     private func load() async {
@@ -542,7 +829,6 @@ struct MacReaderView: View {
     }
 
     private func showSearch(_ text: String? = nil) {
-        setControlsVisible(true)
         panel = .search
         directoryVisible = true
         if let text { query = text }
@@ -552,13 +838,18 @@ struct MacReaderView: View {
         }
     }
 
-    private func setControlsVisible(_ visible: Bool) {
-        if !visible {
-            appearanceVisible = false
-            settingsVisible = false
-            searchFocused = false
+    private func stepLocation(_ direction: Int, from location: Int, in document: TextDocument) {
+        if mode == .paged { turn = ReaderTurn(direction: direction) }
+        else { go(to: document.chapters[location + direction - 1].id) }
+    }
+
+    private func submitLocation(current: Int, count: Int, in document: TextDocument) {
+        if let location = Int(locationDraft.trimmingCharacters(in: .whitespaces)), (1...count).contains(location) {
+            if mode == .paged { turn = ReaderTurn(page: location) }
+            else { go(to: document.chapters[location - 1].id) }
         }
-        withAnimation(.easeInOut(duration: 0.16)) { showsControls = visible }
+        locationFocused = false
+        locationDraft = String(current)
     }
 
     private func search() async {

@@ -42,7 +42,7 @@ enum BookAvailability {
 
 struct Book: Codable, Identifiable, Sendable {
     let id: String
-    let title: String
+    var title: String
     let addedAt: Date
     var progress: ReadingProgress?
     var textLength: Int?
@@ -127,4 +127,17 @@ struct Bookmark: Codable, Identifiable, Equatable, Sendable {
     let isDeleted: Bool
 
     var id: String { "bookmark-\(bookID)-\(offset)" }
+}
+
+
+enum ReaderMarkColor: String, Codable, Sendable {
+    case yellow, green, blue, pink, purple
+}
+
+struct ReaderMark: Codable, Equatable, Identifiable, Sendable {
+    let id: UUID
+    let offset: Int
+    let length: Int
+    let color: ReaderMarkColor
+    var note: String
 }
